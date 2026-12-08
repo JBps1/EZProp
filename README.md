@@ -35,11 +35,10 @@ Close EZProp and make sure no clip jobs are running, then run `git pull` from yo
 
 ## Project layout
 
-- `app.py` and `server.py`: studio and local server
-- `feeds.py` and `discovery_publishers.py`: discovery and archives
-- `pipeline.py`: transcription, clip selection, captions, and rendering
-- `clip_editor/`: manual clip editor
+- `src/`: application, local server, clip pipeline, and setup helpers
+- `assets/`: interface assets, manual clip editor, and built-in sample
+- `requirements/`: Windows dependency lists
 - `docs/`: setup and third-party notices
-- `tests/`: regression tests
+- `tests/`: regression tests (run `.\.venv\Scripts\python.exe tests\run_tests.py` after [manual dependency setup](docs/setup.md))
 
 Your footage stays on the PC with the default local providers. Public discovery and first-run downloads use the internet. Hosted transcription or publishing requires separate setup. Read the [privacy and attribution notes](docs/notices.md) before sharing clips.

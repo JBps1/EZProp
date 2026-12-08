@@ -18,7 +18,7 @@ from publishing import clean_rejected, read_review, review_decision, save_review
 from server import media
 from workspace import database
 
-APP = Path(__file__).resolve().parents[1] / "app.py"
+APP = Path(__file__).resolve().parents[1] / "src/app.py"
 
 
 class SidebarTest(unittest.TestCase):
@@ -264,7 +264,7 @@ class SidebarTest(unittest.TestCase):
             self.click(app, "Use this video")
             self.assertEqual(app.text_input(key="add_source_url").value, video.recording)
 
-    @unittest.skipUnless(APP.with_name("sample.mp4").is_file(), "sample media is unavailable")
+    @unittest.skipUnless((APP.parents[1] / "assets/sample.mp4").is_file(), "sample media is unavailable")
     def test_sample_opens_add_source_without_queueing(self):
         app = self.app()
         self.click(app, "Try a sample")

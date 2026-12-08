@@ -26,7 +26,7 @@ If a download fails, rerun Start. If the prepared speech model fails checksum ve
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements/requirements.txt
 ```
 
 If desired, use Optional Tools to enable Ollama. The Qwen model is not required for basic clipping and is not bundled.
@@ -43,7 +43,7 @@ NVIDIA replaces Sherpa for speaker-colored captions. NVIDIA only separates voice
    https://github.com/NVIDIA/NeMo-Speech.cpp/releases/tag/v0.3.1
    https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf
 2. In the EZProp folder, after creating the Python environment, run:
-   .\.venv\Scripts\python.exe setup_nvidia.py "$HOME\Downloads\nemo-speech-0.3.1-windows-x86_64-cpu.zip" "$HOME\Downloads\Nemotron-3-Diarization.q8_0.gguf"
+   .\.venv\Scripts\python.exe src/setup_nvidia.py "$HOME\Downloads\nemo-speech-0.3.1-windows-x86_64-cpu.zip" "$HOME\Downloads\Nemotron-3-Diarization.q8_0.gguf"
 3. Use speaker colors in the clip settings. A missing, changed, or failed runtime stops the colored export with an error rather than silently falling back. You can disable speaker colors and retry a normal export.
 
 Setup verifies the pinned SHA-256 for both downloads before unpacking. EZProp also checks the model and native runtime files before use. The NVIDIA executable is not Authenticode-signed; matching checksums verify integrity, not absence of security defects. The speaker-caption command receives local WAV and model paths; it does not use a hosted service. OS-level network isolation of the native program was not verified. Keep Windows and dependencies patched. Speaker labels and captions can be wrong, especially for crosstalk or noisy audio; review before publishing.
@@ -64,7 +64,7 @@ Third-party notes for redistribution:
 1. Double-click **Start EzProp.cmd** in the project folder. It starts EZProp and opens your browser. If port 5000 is in use, the launcher stops and shows `error: ezprop already open` (error code 2). It does not open another port or close what is already running. For manual startup, run the command below in the EZProp folder and open [localhost:5000](http://localhost:5000). Keep that PowerShell window open while jobs are running.
 
    ```powershell
-   .\.venv\Scripts\python.exe server.py --local
+   .\.venv\Scripts\python.exe src/server.py --local
    ```
 
    For a desktop icon, create a shortcut to **Start EzProp.cmd** rather than moving the file.
