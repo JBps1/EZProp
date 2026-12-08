@@ -160,7 +160,7 @@ class SidebarTest(unittest.TestCase):
             self.assertEqual(len(cards), 3)
             self.assertTrue(any("i.ytimg.com/vi/aBcDeFg1234" in card for card in cards))
             self.assertTrue(any("example.com/photo.jpg" in card for card in cards))
-            self.assertTrue(any("ARTICLE" in card and "<img" not in card for card in cards))
+            self.assertTrue(any("Article" in card and "<img" not in card for card in cards))
             next(widget for widget in app.radio if widget.label == "Browse").set_value("Video archives").run()
             self.assertFalse(app.exception)
             self.await_archive(app, lambda: any("i.ytimg.com/vi/aBcDeFg1234" in node.proto.body for node in app.get("html")))
@@ -221,6 +221,7 @@ class SidebarTest(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual([item.label for item in app.sidebar.button], [
             "Home", "Discover", "Add video", "Saved videos", "Processing queue", "Needs review", "Approved", "Rejected",
+            "Settings",
         ])
         self.assertTrue(any("Test article" in item.proto.body for item in app.get("html")))
         self.click(app, "Discover", sidebar=True)
@@ -243,6 +244,23 @@ class SidebarTest(unittest.TestCase):
         self.click(app, "Save settings as defaults")
         self.assertEqual(read_json(self.settings)["clips"]["count"], 3)
         self.assertEqual(len(list_jobs("local")), 1)
+
+    def test_settings_save_when_changed_and_apply_to_new_videos(self):
+        app = self.app()
+        self.click(app, "Settings", sidebar=True)
+        self.assertFalse(self.settings.exists())
+        app.slider[0].set_value((20, 20)).run()
+        self.assertEqual(len(app.error), 1)
+        self.assertFalse(self.settings.exists())
+        app.slider[0].set_value((20, 45)).run()
+        app.slider[1].set_value(7).run()
+        app.toggle(key="auto_clean_rejected").set_value(True).run()
+        self.assertFalse(app.exception)
+        saved = read_json(self.settings)
+        self.assertEqual((saved["clips"]["minimum"], saved["clips"]["maximum"], saved["clips"]["count"]), (20, 45, 7))
+        self.assertTrue(saved["auto_clean_rejected"])
+        self.click(app, "Add video", sidebar=True)
+        self.assertEqual(app.slider[1].value, 7)
 
     def test_home_snapshot_shows_public_video_counts_and_thumbnails(self):
         article = Story("Test article", "https://example.com/news", "Test publisher", "Economics", None,
@@ -296,7 +314,6 @@ class SidebarTest(unittest.TestCase):
         self.click(app, "Needs review", sidebar=True)
         self.click(app, "Reject")
         self.click(app, "Rejected", sidebar=True)
-        self.assertFalse(app.toggle[0].value)
         self.click(app, "Move to Trash")
         self.assertEqual(read_review(first)["clips"]["1"]["decision"], "Trash")
         app.radio[0].set_value("Trash").run()
@@ -317,9 +334,10 @@ class SidebarTest(unittest.TestCase):
         self.assertEqual(review_decision(read_review(second)["clips"]["1"]), "Rejected")
         save_review(first, 26, "Rejected", "last")
         app = self.app()
-        self.click(app, "Rejected", sidebar=True)
+        self.click(app, "Settings", sidebar=True)
         self.assertEqual(read_review(second)["clips"]["1"]["decision"], "Skipped")
-        app.toggle[0].set_value(True).run()
+        self.assertFalse(app.toggle(key="auto_clean_rejected").value)
+        app.toggle(key="auto_clean_rejected").set_value(True).run()
         self.assertFalse(app.exception)
         archived = {
             (project, str(item)) for project in (first, second) for item in range(1, 6)

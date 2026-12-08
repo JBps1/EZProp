@@ -1,4 +1,4 @@
-<p align="center"><img width="960" src="docs/ezprop-banner.svg" alt="EZProp — local clip studio for Windows"></p>
+<p align="center"><img width="960" src="docs/ezprop-banner.svg" alt="EZProp: turn long videos into clips worth sharing"></p>
 
 # EZProp
 
@@ -36,7 +36,7 @@ Close EZProp and make sure no clip jobs are running, then run `git pull` from yo
 ## Project layout
 
 - `src/`: application, local server, clip pipeline, and setup helpers
-- `assets/`: interface assets, manual clip editor, and built-in sample
+- `assets/`: the studio’s look and icons, manual clip editor, and built-in sample
 - `requirements/`: Windows dependency lists
 - `docs/`: setup and third-party notices
 - `tests/`: regression tests (run `.\.venv\Scripts\python.exe tests\run_tests.py` after [manual dependency setup](docs/setup.md))
