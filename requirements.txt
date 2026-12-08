@@ -1,0 +1,8 @@
+streamlit>=1.68,<2
+filelock>=4,<5
+faster-whisper>=1.2,<2
+mediapipe>=0.10.32,<0.11
+numpy>=1.25,<3
+requests>=2.32,<3
+python-dotenv>=1,<2
+yt-dlp[default]>=2026.12.6

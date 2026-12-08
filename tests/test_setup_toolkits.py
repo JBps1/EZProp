@@ -1,0 +1,60 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import setup_toolkits as setup
+import pipeline
+
+class ToolkitsTest(unittest.TestCase):
+    def test_consent_denials_make_no_changes(self):
+        with patch.object(setup.sys,"argv",["setup_toolkits.py"]), patch.object(setup,"env_info",return_value=(None,Path("env"),Path("marker"))), patch.object(setup,"missing_tools",return_value=["ffmpeg"]), patch.object(setup,"model_present",return_value=False), patch.object(setup,"consent",return_value=False), patch.object(setup,"install_core") as install:
+            self.assertEqual(setup.main(),0)
+            install.assert_not_called()
+
+    def test_present_dependencies_are_reused(self):
+        py = Path("python")
+        with patch.object(setup,"missing_tools",return_value=[]), patch.object(setup,"model_present",return_value=True), patch.object(setup,"ready_env") as prepare, patch.object(setup,"winget") as install, patch.object(setup,"run") as run:
+            self.assertEqual(setup.install_core(py,Path("env"),Path("marker"),[]),py)
+            prepare.assert_not_called()
+            install.assert_not_called()
+            run.assert_not_called()
+
+    def test_only_missing_dependencies_installed(self):
+        py = Path("python")
+        with patch.object(setup,"missing_tools",return_value=[]), patch.object(setup,"model_present",return_value=False), patch.object(setup,"ready_env",return_value=py), patch.object(setup,"winget") as install, patch.object(setup,"run") as run:
+            self.assertEqual(setup.install_core(None,Path("env"),Path("marker"),["ffmpeg"]),py)
+            install.assert_called_once_with("ffmpeg")
+            self.assertEqual(run.call_args.args[0][2],"install")
+
+    def test_basic_clips_never_call_remote_ranker(self):
+        windows=[
+            {"id":1,"start":0,"end":300,"excerpt":"One complete idea."},
+            {"id":2,"start":240,"end":500,"excerpt":"Overlap."},
+            {"id":3,"start":500,"end":800,"excerpt":"A second idea."},
+        ]
+        with patch.object(pipeline,"ranking_provider",return_value="basic"), patch.object(pipeline,"sentences",return_value=[]), patch.object(pipeline,"candidate_windows",return_value=windows), patch.object(pipeline,"llm") as llm:
+            self.assertEqual([c["id"] for c in pipeline.rank([],30,lambda m:None)],[1,3])
+            llm.assert_not_called()
+
+    def test_explicit_rank_config_takes_precedence(self):
+        with patch.dict(os.environ, {"RANKING_PROVIDER":"openai", "EZPROP_DEFAULT_RANKING_PROVIDER":"basic"}):
+            self.assertEqual(pipeline.ranking_provider(),"openai")
+
+    def test_ranking_defaults_preserve_existing_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            with patch.object(setup,"ROOT",app), patch.object(setup,"SHARED",app/"toolkits"):
+                self.assertEqual(setup.default_ranker(),"ollama")
+                (app/".ezprop-portable").touch()
+                self.assertEqual(setup.default_ranker(),"basic")
+                setup.choose_ranker("ollama")
+                self.assertEqual(setup.default_ranker(),"ollama")
+
+    def test_optional_download_requires_approval(self):
+        with patch("builtins.input", side_effect=["1","n"]), patch.object(setup,"nvidia") as download:
+            setup.extras()
+            download.assert_not_called()
+
+if __name__ == "__main__":
+    unittest.main()

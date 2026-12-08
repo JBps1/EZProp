@@ -1,0 +1,376 @@
+import io
+import os
+import tempfile
+import time
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+from unittest.mock import patch
+
+from starlette.requests import Request
+from streamlit import cache_data, cache_resource
+from streamlit.testing.v1 import AppTest
+
+from feeds import Story
+from jobs import claim_job, configure_import, enqueue, list_jobs, restore_source, retry_job, run_job, trash_source, trashed_sources
+from pipeline import ExportSettings, clip_file, read_json, write_json
+from publishing import clean_rejected, read_review, review_decision, save_review
+from server import media
+from workspace import database
+
+APP = Path(__file__).resolve().parents[1] / "app.py"
+
+
+class SidebarTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=APP.parent)))
+        self.projects = self.root / "projects"
+        self.settings = self.root / "settings.json"
+        self.enterContext(patch.dict(os.environ, {
+            "EZPROP_LOCAL": "1", "EZPROP_SERVER": "1", "EZPROP_STORAGE": str(self.root / "storage"),
+        }))
+        self.enterContext(patch("workspace.DATA", self.projects))
+        self.story = Story("Test recording", "https://example.com/article", "Test publisher", "Economics",
+                           None, "https://example.com/test.mp4")
+        self.enterContext(patch("feeds.collect_feeds", return_value=(
+            [self.story, Story("Test article", "https://example.com/news", "Test publisher", "Economics", None)], [],
+        )))
+        self.enterContext(patch("feeds.collect_followed_feeds", return_value=([], [])))
+        cache_data.clear()
+        cache_resource.clear()
+
+    def await_archive(self, app, predicate):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(.02)
+            app.run()
+        self.fail("Archive refresh did not settle")
+
+    def app(self):
+        return AppTest.from_file(str(APP)).run()
+
+    def click(self, app, label, *, sidebar=False):
+        controls = app.sidebar.button if sidebar else app.button
+        next(item for item in controls if item.label == label).click().run()
+        self.assertFalse(app.exception)
+
+    def source(self, identifier, count=1):
+        project = self.projects / (identifier * 64)
+        project.mkdir(parents=True)
+        write_json(project / "source.json", {"name": f"Example {identifier}.mp4", "duration": 10})
+        (project / "source.mp4").write_bytes(b"Original recording")
+        write_json(project / "picks.json", [
+            {"id": item, "start": 0, "end": 180, "reason": "Example", "copy": "Example copy"}
+            for item in range(1, count + 1)
+        ])
+        for item in range(1, count + 1):
+            clip_file(project, item).write_bytes(b"Rendered clip")
+        return project
+
+    def media_response(self, project, *, download=True):
+        return media(Request({"type": "http", "headers": [], "path_params": {
+            "project": project.name, "clip": "clip-01.mp4",
+        }, "query_string": b"download=1" if download else b""}))
+
+    def test_discover_refresh_bypasses_cache_and_adds_new_items(self):
+        from unittest.mock import Mock
+
+        fresh = Story("Fresh upload after refresh", "https://example.com/current", "Example",
+                      "History", None, "https://example.com/current.mp4")
+        feed = Mock(return_value=([self.story], []))
+        with patch("feeds.collect_feeds", feed):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            self.assertIn(self.story.title, [item.value for item in app.text])
+            self.assertEqual(feed.call_count, 1)
+            feed.return_value = ([fresh], [])
+            app.run()
+            self.assertEqual(feed.call_count, 1)
+            self.click(app, "Refresh")
+            self.assertIn(fresh.title, [item.value for item in app.text])
+            self.assertEqual(feed.call_count, 2)
+
+    def test_deep_follow_adds_public_feed_and_home_snapshot_then_adds_articles(self):
+        from discovery_publishers import DeepPublisherResults, Publisher, load_publishers
+
+        item = Publisher("UC" + "p" * 22, "Fixture follow")
+        video = Story("Followed video", "https://www.youtube.com/watch?v=aBcDeFg1234", item.name,
+                      "Other", None, "https://www.youtube.com/watch?v=aBcDeFg1234", followed=True)
+        article = Story("Followed article", "https://example.org/fresh", item.name,
+                        "Other", None, followed=True)
+        def feed(followed):
+            return ([video, article] if followed[0].article_feed else [video], [])
+        with (patch("discovery_publishers.deep_discover_publishers",
+                    return_value=DeepPublisherResults((item,), 4, 0)),
+              patch("feeds.collect_followed_feeds", side_effect=feed),
+              patch("feeds.followed_articles", return_value=[article]),
+              patch("feeds.add_engagement_counts", return_value={})):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            next(box for box in app.text_input if box.label == "Topic or publisher name").set_value("science")
+            self.click(app, "Deep search")
+            self.click(app, "Follow")
+            self.assertIn(video.title, [element.value for element in app.text])
+            self.assertIn(item.name, next(widget for widget in app.selectbox if widget.label == "Publisher").options)
+            self.click(app, "Home", sidebar=True)
+            self.assertTrue(any(video.title in element.proto.body for element in app.get("html")))
+            self.click(app, "Discover", sidebar=True)
+            next(box for box in app.text_input if "Atom URL" in box.label).set_value("https://example.org/rss")
+            self.click(app, "Add article feed")
+            saved, = load_publishers(self.root / "followed-publishers.json")
+            self.assertEqual(saved.article_feed, "https://example.org/rss")
+            self.assertIn(article.title, [element.value for element in app.text])
+            self.click(app, "Home", sidebar=True)
+            self.assertTrue(any(article.title in element.proto.body for element in app.get("html")))
+            self.click(app, "Discover", sidebar=True)
+            self.click(app, "Unfollow")
+            self.assertFalse(any(element.value == video.title for element in app.text))
+            self.assertEqual(list_jobs("local"), [])
+
+    def test_deep_publisher_search_shows_results_without_following(self):
+        from discovery_publishers import DeepPublisherResults, Publisher
+
+        candidate = Publisher("UC" + "y" * 22, "Deep result channel")
+        with patch("discovery_publishers.deep_discover_publishers",
+                   return_value=DeepPublisherResults((candidate,), 5, 1)) as search:
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            self.assertFalse(search.called)
+            next(box for box in app.text_input if box.label == "Topic or publisher name").set_value("science")
+            self.click(app, "Deep search")
+            self.assertEqual(search.call_args.args[0], "science")
+            self.assertIn(candidate.name, [item.value for item in app.text])
+            self.assertIn("1 new channels from 4 of 5 searches.", [item.value for item in app.caption])
+            self.assertFalse((self.root / "followed-publishers.json").exists())
+
+    def test_discovery_previews_from_feed_video_id_and_missing_image(self):
+        article = Story("With image", "https://example.com/photo", "Test publisher", "Economics", None,
+                        thumbnail="https://example.com/photo.jpg")
+        bare = Story("Text only", "https://example.com/text", "Test publisher", "Economics", None)
+        video = Story("YouTube video", "https://www.youtube.com/watch?v=aBcDeFg1234", "Test publisher",
+                      "Economics", None, "https://www.youtube.com/watch?v=aBcDeFg1234")
+        with (patch("feeds.collect_feeds", return_value=([article, bare, video], [])),
+              patch("feeds.collect_video_catalog", return_value=([video], [], []))):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            next(widget for widget in app.radio if widget.label == "Show").set_value("All").run()
+            cards = [node.proto.body for node in app.get("html") if '<div class="discover-preview">' in node.proto.body]
+            self.assertEqual(len(cards), 3)
+            self.assertTrue(any("i.ytimg.com/vi/aBcDeFg1234" in card for card in cards))
+            self.assertTrue(any("example.com/photo.jpg" in card for card in cards))
+            self.assertTrue(any("ARTICLE" in card and "<img" not in card for card in cards))
+            next(widget for widget in app.radio if widget.label == "Browse").set_value("Video archives").run()
+            self.assertFalse(app.exception)
+            self.await_archive(app, lambda: any("i.ytimg.com/vi/aBcDeFg1234" in node.proto.body for node in app.get("html")))
+
+    def test_deep_follow_keeps_the_panel_and_results_for_following_again(self):
+        from discovery_publishers import DeepPublisherResults, Publisher, load_publishers
+        first = Publisher("UC" + "a" * 22, "First test channel")
+        second = Publisher("UC" + "b" * 22, "Second test channel")
+        with patch("discovery_publishers.deep_discover_publishers",
+                   return_value=DeepPublisherResults((first, second), 4, 0)) as search:
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            app.session_state["publisher-finder-open"] = True
+            next(box for box in app.text_input if box.label == "Topic or publisher name").set_value("science")
+            self.click(app, "Deep search")
+            app.button(key=f"follow-{first.channel_id}").click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(app.session_state["publisher-finder-open"])
+            self.assertEqual(app.button(key=f"follow-{first.channel_id}").label, "Following")
+            self.assertTrue(app.button(key=f"follow-{first.channel_id}").disabled)
+            self.assertEqual(app.button(key=f"follow-{second.channel_id}").label, "Follow")
+            self.assertEqual(next(box.value for box in app.text_input if box.label == "Topic or publisher name"), "science")
+            self.assertEqual(load_publishers(self.root / "followed-publishers.json"), (first,))
+            search.assert_called_once()
+
+    def test_discover_follow_search_selects_and_persists_a_publisher(self):
+        from discovery_publishers import Publisher, load_publishers
+
+        new = Publisher("UC" + "p" * 22, "New test publisher")
+        recording = Story("New publisher recording", "https://example.com/new", new.name,
+                          "Other", None, "https://example.com/new.mp4")
+        with (patch("discovery_publishers.discover_publishers", return_value=[new]) as search,
+              patch("feeds.collect_video_catalog", return_value=([recording], [], [])) as archives):
+            app = self.app()
+            self.click(app, "Discover", sidebar=True)
+            self.assertFalse(search.called)
+            next(box for box in app.text_input if box.label == "Topic or publisher name").set_value("documentaries")
+            self.click(app, "Find publishers")
+            search.assert_called_once()
+            path = self.root / "followed-publishers.json"
+            self.assertFalse(path.exists())
+            self.click(app, "Follow")
+            self.assertEqual(load_publishers(path), (new,))
+            next(widget for widget in app.radio if widget.label == "Browse").set_value("Video archives").run()
+            self.assertFalse(app.exception)
+            self.await_archive(app, lambda: any(item.value == recording.title for item in app.text))
+            self.assertEqual(archives.call_args.kwargs["followed"], (new,))
+            self.assertIn(recording.title, [item.value for item in app.text])
+            self.click(app, "Refresh")
+            self.await_archive(app, lambda: archives.call_count == 2)
+            self.click(app, "Unfollow")
+            self.assertEqual(load_publishers(path), ())
+            self.await_archive(app, lambda: bool(archives.call_args and archives.call_args.kwargs["followed"] == ()))
+            self.assertEqual(list_jobs("local"), [])
+
+    def test_find_content_prefills_without_queueing_and_settings_are_per_upload(self):
+        app = self.app()
+        self.assertFalse(app.exception)
+        self.assertEqual([item.label for item in app.sidebar.button], [
+            "Home", "Discover", "Add video", "Saved videos", "Processing queue", "Needs review", "Approved", "Rejected",
+        ])
+        self.assertTrue(any("Test article" in item.proto.body for item in app.get("html")))
+        self.click(app, "Discover", sidebar=True)
+        self.click(app, "Use this video")
+        self.assertEqual(app.text_input(key="add_source_url").value, self.story.recording)
+        self.assertEqual(list_jobs("local"), [])
+
+        app.slider[1].set_value(2).run()
+        next(item for item in app.toggle if item.label == "Burn captions into video").set_value(False).run()
+        self.click(app, "Generate clips")
+        self.assertFalse(self.settings.exists())
+        job = claim_job()
+        self.assertEqual(job["kind"], "link")
+        self.assertIn('"count": 2', job["payload"])
+        self.assertIn('"captions": false', job["payload"])
+
+        self.click(app, "Add video", sidebar=True)
+        self.assertEqual(app.slider[1].value, 5)
+        app.slider[1].set_value(3).run()
+        self.click(app, "Save settings as defaults")
+        self.assertEqual(read_json(self.settings)["clips"]["count"], 3)
+        self.assertEqual(len(list_jobs("local")), 1)
+
+    def test_home_snapshot_shows_public_video_counts_and_thumbnails(self):
+        article = Story("Test article", "https://example.com/news", "Test publisher", "Economics", None,
+                        thumbnail="https://example.com/photo.jpg")
+        video = Story("Test recording", "https://example.com/article", "Test publisher", "Economics", None,
+                      "https://www.youtube.com/watch?v=aBcDeFg1234", view_count=42)
+        with (patch("feeds.collect_feeds", return_value=([video, article], [])),
+              patch("feeds.add_engagement_counts", return_value={"view_count": 1234, "like_count": 0})):
+            app = self.app()
+            self.assertFalse(app.exception)
+            titles = [item.value for item in app.subheader]
+            self.assertIn("Today’s snapshot", titles)
+            cards = [item.proto.body for item in app.get("html") if 'class="snapshot-item"' in item.proto.body]
+            self.assertEqual(len(cards), 2)
+            self.assertIn("https://i.ytimg.com/vi/aBcDeFg1234/mqdefault.jpg", cards[0])
+            self.assertIn("1,234 views · 0 likes", cards[0])
+            self.assertIn("https://example.com/photo.jpg", cards[1])
+            self.assertNotIn("snapshot-metrics", cards[1])
+            self.click(app, "Use this video")
+            self.assertEqual(app.text_input(key="add_source_url").value, video.recording)
+
+    @unittest.skipUnless(APP.with_name("sample.mp4").is_file(), "sample media is unavailable")
+    def test_sample_opens_add_source_without_queueing(self):
+        app = self.app()
+        self.click(app, "Try a sample")
+        self.assertEqual(app.radio[0].value, "Sample")
+        self.assertEqual(list_jobs("local"), [])
+        self.click(app, "Generate clips")
+        job = claim_job()
+        self.assertEqual((job["kind"], job["label"]), ("local", "sample.mp4"))
+
+    def test_approved_spans_sources_and_undo_trash_restore_preserve_files(self):
+        first, second = self.source("a"), self.source("b")
+        app = self.app()
+        self.click(app, "Needs review", sidebar=True)
+        self.assertEqual(self.media_response(first).status_code, 404)
+        self.click(app, "Approve")
+        self.click(app, "Approve")
+        self.click(app, "Approved", sidebar=True)
+        export_controls = app.button if os.name == "nt" else app.get("link_button")
+        self.assertEqual([item.label for item in export_controls].count("Export MP4"), 2)
+        if os.name == "nt":
+            self.click(app, "Export MP4")
+            aspect = next(widget for widget in app.selectbox if widget.label == "Aspect ratio")
+            self.assertEqual(aspect.options, ["Vertical (9:16)", "Landscape (16:9)", "Square (1:1)"])
+        response = self.media_response(first)
+        self.assertEqual(response.headers["content-disposition"], 'attachment; filename="clip-01.mp4"')
+        app.button(key=f"decision-{first.name}-1").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(self.media_response(first).status_code, 404)
+        self.click(app, "Needs review", sidebar=True)
+        self.click(app, "Reject")
+        self.click(app, "Rejected", sidebar=True)
+        self.assertFalse(app.toggle[0].value)
+        self.click(app, "Move to Trash")
+        self.assertEqual(read_review(first)["clips"]["1"]["decision"], "Trash")
+        app.radio[0].set_value("Trash").run()
+        self.click(app, "Restore to Rejected")
+        self.assertEqual(read_review(first)["clips"]["1"]["decision"], "Rejected")
+        for project in (first, second):
+            self.assertEqual((project / "source.mp4").read_bytes(), b"Original recording")
+            self.assertEqual(clip_file(project, 1).read_bytes(), b"Rendered clip")
+
+    def test_cleanup_moves_ten_oldest_across_sources_only_above_fifty(self):
+        first, second = self.source("a", 26), self.source("b", 25)
+        for item in range(1, 26):
+            with patch("publishing.time.time", return_value=float(item * 2)):
+                save_review(first, item, "Rejected", "first")
+            with patch("publishing.time.time", return_value=float(item * 2 + 1)):
+                save_review(second, item, "Skipped" if item == 1 else "Rejected", "second")
+        clean_rejected((first, second))
+        self.assertEqual(review_decision(read_review(second)["clips"]["1"]), "Rejected")
+        save_review(first, 26, "Rejected", "last")
+        app = self.app()
+        self.click(app, "Rejected", sidebar=True)
+        self.assertEqual(read_review(second)["clips"]["1"]["decision"], "Skipped")
+        app.toggle[0].set_value(True).run()
+        self.assertFalse(app.exception)
+        archived = {
+            (project, str(item)) for project in (first, second) for item in range(1, 6)
+        }
+        actual = {(project, item) for project in (first, second) for item, saved in read_review(project)["clips"].items()
+                  if review_decision(saved) == "Trash"}
+        self.assertEqual(actual, archived)
+        self.assertEqual((first / "source.mp4").read_bytes(), b"Original recording")
+
+    def test_retry_keeps_the_step_and_uses_saved_work(self):
+        job_id = enqueue("local", "upload", "Test.mp4", {"name": "Test.mp4", "url": "", "defaults": {}},
+                         upload=io.BytesIO(b"Fixture"))
+        project = self.source("a")
+        write_json(project / "transcript.json", [[0, 6, "Test transcript."]])
+        with patch("jobs.import_source", return_value=project), patch("pipeline.render", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                run_job(claim_job())
+        self.assertEqual(list_jobs("local")[0]["step"], "Rendering")
+        with database() as db:
+            db.execute("UPDATE jobs SET state = 'failed' WHERE id = ?", (job_id,))
+        retry_job("local", job_id)
+        with (patch("jobs.import_source") as import_source, patch("pipeline.transcribe") as transcribe,
+              patch("pipeline.rank") as rank, patch("pipeline.render")):
+            self.assertEqual(run_job(claim_job()), "Clips ready")
+        import_source.assert_not_called()
+        transcribe.assert_not_called()
+        rank.assert_not_called()
+
+    def test_source_trash_restore_preserves_files_and_job_history(self):
+        project = self.source("a")
+        job_id = enqueue("local", "render", "Disposable", {}, project=project.name)
+        with self.assertRaises(ValueError):
+            trash_source("local", project.name)
+        with database() as db:
+            db.execute("UPDATE jobs SET state = 'complete' WHERE id = ?", (job_id,))
+        trash_source("local", project.name)
+        self.assertFalse(project.exists())
+        trashed, = trashed_sources("local")
+        self.assertEqual((trashed / "source.mp4").read_bytes(), b"Original recording")
+        self.assertEqual(list_jobs("local")[0]["id"], job_id)
+        restore_source("local", trashed.name)
+        self.assertTrue(clip_file(project, 1).exists())
+        self.assertEqual(trashed_sources("local"), [])
+
+    def test_reimport_with_different_settings_preserves_the_original(self):
+        original = self.source("a")
+        settings = {"export": asdict(ExportSettings(captions=False))}
+        changed = configure_import(original, settings)
+        self.assertNotEqual(changed, original)
+        self.assertEqual(configure_import(original, settings), changed)
+        self.assertEqual((changed / "source.mp4").read_bytes(), (original / "source.mp4").read_bytes())
+        self.assertFalse((original / "settings.json").exists())
+        self.assertFalse(read_json(changed / "settings.json")["export"]["captions"])
+        self.assertEqual(clip_file(original, 1).read_bytes(), b"Rendered clip")

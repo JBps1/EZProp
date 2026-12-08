@@ -1,0 +1,17 @@
+[server]
+address = "127.0.0.1"
+port = 5000
+maxUploadSize = 1024
+headless = true
+runOnSave = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "dark"
+primaryColor = "#75E2BF"
+backgroundColor = "#10151B"
+secondaryBackgroundColor = "#1A232D"
+textColor = "#EBF0F6"
+font = "sans serif"
